@@ -396,6 +396,8 @@ func (h *IndexHandler) handleIndex(r *http.Request) webutil.Response {
 }
 ```
 
+When a handler renders a filtered table, parse the query parameters into the filter struct in one named function and call it from every route that renders that table. Copying the parsing into each route is how the filters drift apart. See the *Package pkg/pgutil/dynamic* section.
+
 # Package pkg/app/templates
 
 When using templ as template engine, the package `./pkg/app/templates` looks like described here.
@@ -539,9 +541,13 @@ templ (v *RequestAwareViewer) page(title string) {
 }
 ```
 
+The SDK ships no table-state helpers and no table components, because projects do not share a CSS framework. The sort key lookup, the links the headers point at and the pager all live in the project. See `examples/full/pkg/app/templates/users.templ` for a worked Bulma version.
+
 # Package pkg/pgutil
 
 The package `./pkg/pgutil` provides utilities for PostgreSQL database operations and is the recommended way to handle database connections and migrations.
+
+Its sub-package `./pkg/pgutil/dynamic` builds filtered, sorted and paginated queries for the cases SQLC cannot express. It is documented in its own section below.
 
 ## Integration with Dependency Injection
 
@@ -634,6 +640,163 @@ Use `context.WithoutCancel` only when a write must complete *after* the parent c
 Inside a river `Work` method, never wrap the ctx that River passes in. River already manages job timeouts and propagates cancellation through that ctx.
 
 Every `context.WithoutCancel` call site should carry a one-line comment explaining why cancellation is being dropped — otherwise the next reader cannot tell deliberate use from accidental use.
+
+# Package pkg/pgutil/dynamic
+
+The package `./pkg/pgutil/dynamic` helps build `SELECT` queries whose shape is only known at runtime, for the cases SQLC cannot express.
+
+It is deliberately small: it derives the column list from the row struct, runs the query and scans the result. **The application writes the query itself**, with [go-sqlbuilder](https://github.com/huandu/go-sqlbuilder). There is no filter, sort or pagination model in the SDK — those belong to the application, which knows its own columns.
+
+SQLC stays the default. Reach for `dynamic` only when the *shape* of the query depends on the request:
+
+- **Optional predicates.** The SQLC workaround is a chain of `sqlc.narg('x')::text is null or col = sqlc.narg('x')`. It grows with every filter, and the planner rarely uses an index for a disjunction whose left side is a parameter null-check.
+- **User-selectable ordering**, which SQLC cannot express at all.
+
+Everything else belongs in a `query_*.sql` file. A dynamic query is a fallback, not a default. Do not convert working static queries.
+
+## The API
+
+```go
+type DBTX interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}
+
+type Query func(b *sqlbuilder.SelectBuilder)
+
+type Table struct {
+	DB   DBTX
+	Name string
+}
+
+func (t Table) Select[T any](ctx context.Context, queries ...Query) ([]T, error)
+func (t Table) One[T any](ctx context.Context, queries ...Query) (T, error)
+func (t Table) Count(ctx context.Context, queries ...Query) (int, error)
+
+func Expr(b *sqlbuilder.SelectBuilder, format string, args ...any) string
+```
+
+`Select`, `One` and `Count` are **generic methods**, which requires **Go 1.27**. The row type appears only in the result and can never be inferred, so it is always written out: `Select[FullExampleUserPost](ctx, ...)`.
+
+A `Table` binds the relation to the connection it is queried on, so a listing and its total cannot disagree about either. Construct it where the connection is in scope — there is no constructor, just the two fields.
+
+`Query` values compose, which is how the filtering part is kept separate from the ordering and the window: pass both to `Select`, and only the filtering one to `Count`, so the total matches the list.
+
+The `DB` field is satisfied by `*pgxpool.Pool`, `pgx.Tx` and the SQLC `Queries` connection alike, so a dynamic query works inside `pgutil.Tx` unchanged.
+
+## Requirements and constraints
+
+- The project's `sqlc.yaml` must set `emit_db_tags: true`, which is already the canonical configuration. The `SELECT` list is derived from the `db` struct tags of the SQLC-generated model, and rows are scanned back into that same model with `pgx.RowToStructByName`. No separate row struct.
+- **A dynamic query reads one relation and never joins.** Build the joins and aggregates into a view with a repeatable `R__*.sql` migration and point the query at the view. Postgres then plans the join once. A `jsonb_agg` column deserialises straight into a nested struct field, because `RowToStructByName` only recurses into *embedded* structs and treats a named struct field as a single scan target.
+- The table name is written by the program and interpolated as-is, so it must be a constant and schema-qualified.
+
+## Writing the query
+
+The query lives next to the generated code, inside package `sqlc`, so it can reach the unexported connection field. That also keeps go-sqlbuilder out of the handler package:
+
+```go
+package sqlc
+
+const userPostsTable = "full_example.user_posts"
+
+type UserPostFilter struct {
+	Search    string
+	Published *bool
+}
+
+func (f UserPostFilter) where(b *sqlbuilder.SelectBuilder) {
+	if f.Search != "" {
+		pattern := "%" + f.Search + "%"
+		b.Where(b.Or(
+			b.ILike("user_name", pattern),
+			b.ILike("post_title", pattern),
+		))
+	}
+
+	if f.Published != nil {
+		b.Where(b.Equal("post_published", *f.Published))
+	}
+}
+
+// userPosts reads q.db at call time, so the binding follows into a transaction
+// opened with WithTx.
+func (q *Queries) userPosts() dynamic.Table {
+	return dynamic.Table{DB: q.db, Name: userPostsTable}
+}
+
+func (q *Queries) ListUserPosts(
+	ctx context.Context,
+	filter UserPostFilter,
+	page UserPostPage,
+) ([]FullExampleUserPost, error) {
+	return q.userPosts().Select[FullExampleUserPost](ctx, filter.where, page.window)
+}
+
+func (q *Queries) CountUserPosts(ctx context.Context, filter UserPostFilter) (int, error) {
+	return q.userPosts().Count(ctx, filter.where)
+}
+```
+
+## Ordering must come from a lookup
+
+Values are bound as placeholders, but identifiers and `ORDER BY` expressions are not — go-sqlbuilder writes them into the query as given. **Never pass a request value into `OrderBy`, a column name, or `Expr`.**
+
+Map the request to SQL through a lookup the application owns, and fall back to a default on a miss so a stale bookmark still renders:
+
+```go
+var UserPostOrders = map[string]string{
+	"name":    "lower(user_name)",
+	"created": "post_created_at",
+}
+
+const DefaultUserPostOrder = "created"
+
+func (p UserPostPage) orderBy() string {
+	expr, ok := UserPostOrders[p.Order]
+	if !ok {
+		expr = UserPostOrders[DefaultUserPostOrder]
+	}
+
+	direction := " asc"
+	if p.Descending {
+		direction = " desc"
+	}
+
+	// post_id breaks ties, because none of the sortable columns is unique and
+	// LIMIT/OFFSET over a non-unique order repeats rows between pages.
+	return expr + direction + ", post_id asc"
+}
+
+func (p UserPostPage) window(b *sqlbuilder.SelectBuilder) {
+	b.OrderBy(p.orderBy())
+	b.Limit(p.Limit).Offset(p.Offset)
+}
+```
+
+Always end a paginated ordering with a unique tiebreaker. Without one, `LIMIT`/`OFFSET` over a non-unique sort column silently repeats and drops rows between pages.
+
+Clamp `per_page` when the page size is taken from the request. An unclamped value is an easy way to exhaust memory.
+
+## Raw fragments
+
+`dynamic.Expr` is the escape hatch for predicates the typed builder methods cannot express, mainly the JSONB operators:
+
+```go
+b.Where(dynamic.Expr(b, "project->'prp_teams' ?? ?", team))
+```
+
+- `?` binds the matching argument as a placeholder.
+- `??` is a literal `?`, the JSONB containment operator.
+- A literal `$` is escaped automatically. This matters: `$`, not `?`, is go-sqlbuilder's own placeholder character, so an unescaped `$0` inside a fragment crashes its compiler and other `$` sequences are silently rewritten.
+
+The format string must be a constant.
+
+## Handlers and templates
+
+Parse the request once, in a named function, and call it from every route that renders the table. Copying the parsing into each route is how the filters drift apart. A working example — filter form, sortable headers, pager, all in Bulma — is in `examples/full`:
+
+- `pkg/dal/sqlc/dynamic_user_posts.go` — the query, the order lookup and the window
+- `pkg/app/handlers/users.go` — `parseUserPostFilter` and `parseUserPostPage`
+- `pkg/app/templates/users.templ` — the markup
 
 # Package pkg/riverutil
 
@@ -916,6 +1079,12 @@ The package `./pkg/dal/sqlc` contains all SQL queries, when using SQLC.
 
 SQL queries are stored in files with the name pattern `query_$table.sql`. SQLC reads those files and writes Go code in `query_$table.sql.go`. The command for this is `go run github.com/sqlc-dev/sqlc/cmd/sqlc generate`, which gets executed by `go generate`.
 
+## Dynamic queries
+
+SQLC cannot express optional predicates or user-selectable ordering. Do **not** work around it with a chain of `sqlc.narg('x')::text is null or col = sqlc.narg('x')`: it grows unreadable with every filter and the planner rarely uses an index for it. There is no workaround at all for a dynamic `ORDER BY`.
+
+A query whose shape depends on the request — the usual case is a large HTML table with filters, sortable columns and paging — goes through `pkg/pgutil/dynamic` instead, against a flat view built by a repeatable migration. See the *Package pkg/pgutil/dynamic* section. Every other query stays here as a `query_*.sql` file.
+
 ## Fully-qualified table names
 
 Every table, view and function reference carries the application schema prefix — in the query files and in the migration files that define them. The prefix is the value the project provides as `pgutil.Schema`:
@@ -975,6 +1144,9 @@ sql:
 
         emit_json_tags: true
         emit_pointers_for_null_types: true
+
+        # emit_db_tags is required. pkg/pgutil/dynamic derives the SELECT list
+        # and the scan targets of dynamic queries from these tags.
         emit_db_tags: true
 
         output_db_file_name: gen_db.go
