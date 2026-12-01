@@ -1,6 +1,7 @@
 package cmdutil
 
 import (
+	"errors"
 	"context"
 	"log/slog"
 	"net"
@@ -16,8 +17,9 @@ import (
 type fakeLogsCollector struct {
 	collogspb.UnimplementedLogsServiceServer
 
-	mu   sync.Mutex
-	logs []string
+	mu    sync.Mutex
+	logs  []string
+	attrs []map[string]string
 }
 
 func (c *fakeLogsCollector) Export(ctx context.Context, req *collogspb.ExportLogsServiceRequest) (*collogspb.ExportLogsServiceResponse, error) {
@@ -28,6 +30,12 @@ func (c *fakeLogsCollector) Export(ctx context.Context, req *collogspb.ExportLog
 		for _, sl := range rl.ScopeLogs {
 			for _, record := range sl.LogRecords {
 				c.logs = append(c.logs, record.Body.GetStringValue())
+
+				attrs := map[string]string{}
+				for _, kv := range record.Attributes {
+					attrs[kv.Key] = kv.Value.String()
+				}
+				c.attrs = append(c.attrs, attrs)
 			}
 		}
 	}
@@ -40,7 +48,7 @@ type otelTestRunner struct{}
 func (otelTestRunner) Bind(*cobra.Command) error { return nil }
 
 func (otelTestRunner) Run(ctx context.Context, _ []string) error {
-	slog.InfoContext(ctx, "test-log")
+	slog.InfoContext(ctx, "test-log", "error", errors.New("boom"), "count", 3)
 	slog.DebugContext(ctx, "filtered-log")
 	return nil
 }
@@ -68,4 +76,9 @@ func TestWithLogToGraylogOtel(t *testing.T) {
 	defer collector.mu.Unlock()
 
 	require.Equal(t, []string{"test-log"}, collector.logs)
+	require.Equal(t, []map[string]string{{
+		"count":             "int_value:3",
+		"exception.message": `string_value:"boom"`,
+		"exception.type":    `string_value:"*errors.errorString"`,
+	}}, collector.attrs)
 }
