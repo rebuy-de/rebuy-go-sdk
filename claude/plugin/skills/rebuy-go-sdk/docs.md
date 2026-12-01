@@ -204,6 +204,210 @@ from the OIDC userinfo endpoint, so the Keycloak role mappers need "Add to
 userinfo" enabled. `webutil.DevAuthMiddleware` takes the selectable roles,
 where `client:role` declares a resource role.
 
+# File cmd/parameters.go and Vault
+
+Secrets come from HashiCorp Vault through `pkg/vaultutil`. Only the `daemon`
+command talks to Vault. The `dev` command never initializes Vault.
+
+## Vault manager in cmd/root.go
+
+The `DaemonRunner` binds `vaultutil.Params`, initializes the manager at the start
+of `Run`, defers `Close` directly after `Init` and provides the manager to dig.
+`Close` stops the token renewal and revokes the token. Without the `defer`, the
+process can exit while the revocation is still in flight.
+
+```go
+type DaemonRunner struct {
+	vault vaultutil.Params
+	auth  AuthParams
+	slack SlackParams
+}
+
+func (r *DaemonRunner) Bind(cmd *cobra.Command) error {
+	r.vault.Bind(cmd)
+	r.auth.Bind(cmd)
+	r.slack.Bind(cmd)
+	return nil
+}
+
+func (r *DaemonRunner) Run(ctx context.Context, _ []string) error {
+	c := dig.New()
+
+	manager, err := vaultutil.Init(ctx, r.vault)
+	if err != nil {
+		return fmt.Errorf("init vault: %w", err)
+	}
+	defer manager.Close()
+
+	err = errors.Join(
+		digutil.ProvideValue(c, manager),
+		c.Provide(r.auth.ProvideProdMiddleware),
+		c.Provide(r.slack.ProvideProdClient),
+	)
+	if err != nil {
+		return err
+	}
+
+	return RunServer(ctx, c)
+}
+
+type DevRunner struct {
+	slack SlackParams
+}
+
+func (r *DevRunner) Bind(cmd *cobra.Command) error {
+	r.slack.Bind(cmd)
+	return nil
+}
+
+func (r *DevRunner) Run(ctx context.Context, _ []string) error {
+	c := dig.New()
+
+	err := errors.Join(
+		digutil.ProvideValue(c, webutil.DevAuthMiddleware("rebuy-tech")),
+		c.Provide(r.slack.ProvideDevClient),
+	)
+	if err != nil {
+		return err
+	}
+
+	return RunServer(ctx, c)
+}
+```
+
+`vaultutil.Init` logs in with the Kubernetes service account. The role defaults
+to the project name. For local tests against the real Vault, pass
+`--vault-address` and `--vault-token`.
+
+## Parameter types in cmd/parameters.go
+
+`./cmd/parameters.go` contains one `XxxParams` type for each integration that
+needs flags, secrets or both. Each type has:
+
+- `Bind(cmd)` for the flags. Fallback values can be arguments, so `daemon` and
+  `dev` can use different defaults.
+- `ProvideProdXxx(manager *vaultutil.Manager, ...)` reads the secrets from Vault
+  and returns the client. The `daemon` command uses it.
+- `ProvideDevXxx(...)` returns the client without Vault. The `dev` command uses
+  it.
+
+The secret struct is an anonymous struct inside the provider, so each provider
+reads only the keys it needs. The secret paths are constants at the top of the
+file.
+
+```go
+const (
+	GenericSecretPath   = "generic/data/my-project"
+	TerraformSecretPath = "terraform/data/my-project"
+)
+
+type AuthParams struct {
+	config webutil.AuthConfig
+}
+
+func (p *AuthParams) Bind(cmd *cobra.Command) {
+	p.config.Bind(cmd)
+}
+
+func (p *AuthParams) ProvideProdMiddleware(ctx context.Context, manager *vaultutil.Manager) (webutil.AuthMiddleware, error) {
+	secrets, err := vaultutil.DecodeSecret[webutil.AuthSecrets](manager, TerraformSecretPath)
+	if err != nil {
+		return nil, fmt.Errorf("decode auth secrets: %w", err)
+	}
+
+	config := p.config
+	config.Secrets = secrets
+
+	middleware, err := webutil.NewAuthMiddleware(ctx, config)
+	if err != nil {
+		return nil, fmt.Errorf("create auth middleware: %w", err)
+	}
+
+	return webutil.AuthMiddleware(middleware), nil
+}
+
+type SlackParams struct {
+	apiURL string
+}
+
+func (p *SlackParams) Bind(cmd *cobra.Command) {
+	cmd.PersistentFlags().StringVar(
+		&p.apiURL, "slack-api-url", slack.APIURL,
+		`URL of the Slack API.`)
+}
+
+func (p *SlackParams) ProvideProdClient(manager *vaultutil.Manager) (*slack.Client, error) {
+	secrets, err := vaultutil.DecodeSecret[struct {
+		Token string `vault:"slack-token"`
+	}](manager, GenericSecretPath)
+	if err != nil {
+		return nil, fmt.Errorf("decode slack secrets: %w", err)
+	}
+
+	return slack.New(secrets.Token, slack.OptionAPIURL(p.apiURL)), nil
+}
+
+func (p *SlackParams) ProvideDevClient(ctx context.Context) (*slack.Client, error) {
+	token := os.Getenv("SLACK_TOKEN")
+	if token == "" {
+		logutil.Get(ctx).Warn("disable Slack integration, because SLACK_TOKEN is not set")
+		return nil, nil
+	}
+
+	return slack.New(token, slack.OptionAPIURL(p.apiURL)), nil
+}
+```
+
+Rules:
+
+- Secret paths:
+  - `generic/data/<project>` contains secrets that people store by hand, e.g.
+    API tokens.
+  - `terraform/data/<project>` contains secrets that Terraform manages, e.g.
+    database credentials and the OIDC client (`webutil.AuthSecrets`).
+  - The `data/` segment is necessary, because both are KV v2 engines.
+- Use the `vault:"key"` tag to map the Vault keys. Use `vault:",squash"` to
+  embed a struct like `webutil.AuthSecrets` in a larger secret struct.
+- Missing keys:
+  - By default, `DecodeSecret` returns an error for a key that is missing in
+    Vault. Use this default for all mandatory secrets.
+  - Use `vaultutil.DecodeSecretWithNoErrorUnset()` only for optional
+    integrations. If the values are empty, log a warning and return a `nil`
+    client. Consumers must then handle the `nil` client.
+- Dev secrets:
+  - Dev providers read secrets from environment variables, not from flags.
+    Flags show up in the shell history and `--help`.
+  - If an environment variable is missing, disable the integration with a
+    warning. Do not fail.
+- Do not decode secrets in `Run` and do not put the secret values into dig.
+  Provide the client that needs the secret.
+- Do not read Vault with `manager.GetClient().Logical().Read` and do not copy
+  `DecodeSecret` into the project. Use `vaultutil.DecodeSecret`.
+
+## AWS credentials
+
+`vaultutil` can get short-lived AWS credentials from the Vault AWS secrets
+engine. Call `BindAWS` in addition to `Bind`. It adds `--vault-aws-engine-path`
+(default `aws`) and `--vault-aws-role` (default is the project name).
+
+```go
+func (r *DaemonRunner) Bind(cmd *cobra.Command) error {
+	r.vault.Bind(cmd)
+	r.vault.BindAWS(cmd)
+	return nil
+}
+```
+
+`manager.AWSConfig(ctx)` returns an `*aws.Config` for `eu-west-1`. Its
+credentials provider gets new credentials from Vault before the old ones
+expire. Provide it from a `ProvideProd` function in `cmd/parameters.go`. The
+`dev` command loads a local AWS profile with `config.LoadDefaultConfig`
+instead.
+
+The leases of the AWS credentials belong to the Vault token. `manager.Close()`
+revokes the token and therefore also the credentials. Keep the manager open as
+long as the AWS clients are in use.
+
 
 # Package pkg/bll
 
