@@ -113,6 +113,13 @@ func NewRootCommand() *cobra.Command {
 
 It might contain additional commands, but `daemon` and `dev` are mandatory. The `cmdutil.With*` options are also mandatory.
 
+`cmdutil.WithLogToGraylog()` selects the log backend from command line flags. The application code is the same for both:
+
+* `--gelf-address host:port`: logs go to Graylog.
+* `--otel-endpoint host:port`: logs go to the OTLP gRPC endpoint of an OpenTelemetry collector (for example `otel-collector-cluster.default.svc.cluster.local:4317`), without TLS. `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` override the default resource attributes.
+
+The flags are mutually exclusive. Traces stay on DataDog and metrics stay on Prometheus.
+
 A Runner looks like this:
 
 ```
