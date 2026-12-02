@@ -1,6 +1,7 @@
 package cmdutil
 
 import (
+	"fmt"
 	"log/slog"
 	"os"
 	"time"
@@ -79,15 +80,34 @@ func WithLogToGraylog() Option {
 	return WithLogToGraylogHostname("")
 }
 
+// WithLogToGraylogHostname adds the flags --gelf-address and --otel-endpoint.
+// Only one of them may be set. With --gelf-address, logs go to Graylog. With
+// --otel-endpoint, logs go to the OTLP gRPC endpoint of an OpenTelemetry
+// collector.
 func WithLogToGraylogHostname(hostname string) Option {
-	var gelfAddress string
+	var (
+		gelfAddress  string
+		otelEndpoint string
+	)
 
 	return func(cmd *cobra.Command) error {
 		cmd.PersistentFlags().StringVar(
 			&gelfAddress, "gelf-address", "",
 			`Address to Graylog for logging (format: "ip:port").`)
+		cmd.PersistentFlags().StringVar(
+			&otelEndpoint, "otel-endpoint", "",
+			`OTLP gRPC endpoint of an OpenTelemetry collector for logging (format: "host:port"). Replaces Graylog.`)
 
 		cmd.PersistentPreRun = func(cmd *cobra.Command, args []string) {
+			if gelfAddress != "" && otelEndpoint != "" {
+				must(fmt.Errorf("--gelf-address and --otel-endpoint are mutually exclusive"))
+			}
+
+			if otelEndpoint != "" {
+				setupOtelLogging(cmd.Context(), otelEndpoint)
+				return
+			}
+
 			if gelfAddress == "" {
 				return
 			}

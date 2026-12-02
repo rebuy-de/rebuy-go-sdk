@@ -74,6 +74,7 @@ func WithRunner(runner Runner) Option {
 
 		cmd.Run = func(cmd *cobra.Command, args []string) {
 			ctx := SignalRootContext()
+			defer runShutdown(ctx)
 			err := runner.Run(ctx, args)
 			must(err)
 		}
