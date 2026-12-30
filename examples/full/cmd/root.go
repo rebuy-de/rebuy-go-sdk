@@ -9,6 +9,7 @@ import (
 	"github.com/rebuy-de/rebuy-go-sdk/v10/examples/full/web"
 	"github.com/rebuy-de/rebuy-go-sdk/v10/pkg/cmdutil"
 	"github.com/rebuy-de/rebuy-go-sdk/v10/pkg/digutil"
+	"github.com/rebuy-de/rebuy-go-sdk/v10/pkg/mcputil"
 	"github.com/rebuy-de/rebuy-go-sdk/v10/pkg/pgutil"
 	"github.com/rebuy-de/rebuy-go-sdk/v10/pkg/webutil"
 	"github.com/redis/go-redis/v9"
@@ -115,6 +116,7 @@ func (r *DevRunner) Run(ctx context.Context, _ []string) error {
 			})
 		}),
 		c.Provide(func() webutil.AuthMiddleware { return webutil.DevAuthMiddleware(SomeTeam, SomeResourceRole) }),
+		digutil.ProvideValue(c, mcputil.DevAuth(SomeResourceRole)),
 	)
 	if err != nil {
 		return err

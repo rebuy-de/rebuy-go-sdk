@@ -5,10 +5,12 @@ import (
 	"errors"
 
 	"github.com/rebuy-de/rebuy-go-sdk/v10/examples/full/pkg/app/handlers"
+	"github.com/rebuy-de/rebuy-go-sdk/v10/examples/full/pkg/app/mcptools"
 	"github.com/rebuy-de/rebuy-go-sdk/v10/examples/full/pkg/app/templates"
 	"github.com/rebuy-de/rebuy-go-sdk/v10/examples/full/pkg/app/workers"
 	"github.com/rebuy-de/rebuy-go-sdk/v10/examples/full/pkg/dal/sqlc"
 	"github.com/rebuy-de/rebuy-go-sdk/v10/pkg/digutil"
+	"github.com/rebuy-de/rebuy-go-sdk/v10/pkg/mcputil"
 	"github.com/rebuy-de/rebuy-go-sdk/v10/pkg/pgutil"
 	"github.com/rebuy-de/rebuy-go-sdk/v10/pkg/runutil"
 	"github.com/rebuy-de/rebuy-go-sdk/v10/pkg/webutil"
@@ -35,6 +37,11 @@ func RunServer(ctx context.Context, c *dig.Container) error {
 		webutil.ProvideHandler(c, handlers.NewIndexHandler),
 		webutil.ProvideHandler(c, handlers.NewHealthHandler),
 		webutil.ProvideHandler(c, handlers.NewUsersHandler),
+		webutil.ProvideHandler(c, mcputil.NewHandler),
+
+		// Register MCP tools
+		digutil.ProvideValue(c, mcputil.Info{Name: "full-example", Title: "Full Example"}),
+		mcputil.Provide(c, mcptools.NewListUsers),
 
 		c.Provide(func(
 			authMiddleware webutil.AuthMiddleware,
