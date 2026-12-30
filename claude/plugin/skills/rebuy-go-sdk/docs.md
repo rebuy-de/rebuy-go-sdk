@@ -1121,6 +1121,56 @@ c.Invoke(riverutil.Migrate),
 
 `riverutil` names that schema explicitly instead of relying on `search_path`: `NewRiverClient` sets `river.Config.Schema` and `Migrate` sets `rivermigrate.Config.Schema`, both from the injected `pgutil.Schema`. A worker's `Config(*river.Config)` runs after that and can override it, but there is no reason to.
 
+# Package pkg/mcputil
+
+The package `./pkg/mcputil` serves an [MCP](https://modelcontextprotocol.io) server at `/mcp`, using the [official Go library](https://github.com/modelcontextprotocol/go-sdk). It uses stateless Streamable HTTP, so it works with several replicas. Each tool call is logged with tool name, user, duration and error, but without arguments.
+
+## Integration with Dependency Injection
+
+In `cmd/server.go`, describe the server, register the tools and mount the handler:
+
+```go
+digutil.ProvideValue(c, mcputil.Info{Name: "my-app", Title: "My App", Instructions: mcptools.Instructions}),
+mcputil.Provide(c, mcptools.NewListUsers),
+webutil.ProvideHandler(c, mcputil.NewHandler),
+```
+
+`Name` is mandatory. The server does not start without it.
+
+## Authentication
+
+`mcputil.Auth` is mandatory. The server does not start without it. Provide it in the runners in `cmd/root.go`:
+
+- `mcputil.NewAuth(ctx, mcputil.AuthConfig{...})` accepts Keycloak access tokens with the configured audience and role. It also serves the OAuth metadata, so that clients find the login.
+- `mcputil.DevAuth("client:role")` accepts only the token `dev`. Use it only in the `DevRunner`.
+- `mcputil.NoAuth()` lets everybody use the server.
+
+A role in the form `client:role` is a resource role, everything else is a realm role. Tools get the user with `webutil.AuthInfoFromContext(ctx)`.
+
+## Defining Tools
+
+Tools live in `./pkg/app/mcptools`, one per file, like river workers. Each tool is a separate type that implements `mcputil.Configer`. Put helpers that several tools need into `mcptools.go`:
+
+```go
+func (t *ListUsers) Config(server *mcp.Server) error {
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_users",
+		Description: "List all users.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, t.call)
+
+	return nil
+}
+
+func (t *ListUsers) call(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, ListUsersOutput, error) {
+	// ...
+}
+```
+
+- Tool names must be unique in the whole application. The library silently replaces a tool with the same name.
+- Return separate output types and not the SQLC models, to keep the output compact and stable.
+- The client sees the error text of a tool.
+
 # Package pkg/dal/sqlc
 
 The package `./pkg/dal/sqlc` contains all SQL queries, when using SQLC.
