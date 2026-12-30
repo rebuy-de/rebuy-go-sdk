@@ -1135,6 +1135,8 @@ mcputil.Provide(c, mcptools.NewListUsers),
 webutil.ProvideHandler(c, mcputil.NewHandler),
 ```
 
+`Name` is mandatory. The server does not start without it.
+
 ## Authentication
 
 `mcputil.Auth` is mandatory. The server does not start without it. Provide it in the runners in `cmd/root.go`:

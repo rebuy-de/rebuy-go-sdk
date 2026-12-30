@@ -29,6 +29,10 @@ type Handler struct {
 }
 
 func NewHandler(info Info, auth Auth, configers ConfigGroup) (*Handler, error) {
+	if info.Name == "" {
+		return nil, errors.New("mcputil.Info needs a name")
+	}
+
 	if auth.wrap == nil {
 		return nil, errors.New("mcputil.Auth is not set, use NewAuth, DevAuth or NoAuth")
 	}

@@ -2,8 +2,10 @@ package mcputil
 
 import (
 	"context"
+	"errors"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/rebuy-de/rebuy-go-sdk/v10/pkg/logutil"
 	"github.com/rebuy-de/rebuy-go-sdk/v10/pkg/typeutil"
@@ -48,6 +50,8 @@ func logMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 
 		toolResult, _ := result.(*mcp.CallToolResult)
 		switch {
+		case isClientError(err):
+			logger.Warn("MCP tool call rejected", "error", err)
 		case err != nil:
 			logger.Error("MCP tool call failed", "error", err)
 		case toolResult != nil && toolResult.IsError:
@@ -57,5 +61,19 @@ func logMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 		}
 
 		return result, err
+	}
+}
+
+func isClientError(err error) bool {
+	var rpcErr *jsonrpc.Error
+	if !errors.As(err, &rpcErr) {
+		return false
+	}
+
+	switch rpcErr.Code {
+	case jsonrpc.CodeInvalidParams, jsonrpc.CodeInvalidRequest, jsonrpc.CodeMethodNotFound:
+		return true
+	default:
+		return false
 	}
 }
